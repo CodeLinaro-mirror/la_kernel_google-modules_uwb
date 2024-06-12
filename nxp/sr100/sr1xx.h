@@ -16,3 +16,4 @@ const unsigned long PWR_ENABLE = 1;
 const unsigned long ABORT_READ_PENDING = 2;
 const unsigned long PWR_SUSPEND = 3;
 const unsigned long PWR_RESUME = 4;
+const unsigned long PWR_KEEP_POWER = 5;

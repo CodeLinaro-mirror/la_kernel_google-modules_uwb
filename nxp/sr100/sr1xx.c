@@ -117,6 +117,7 @@ struct sr1xx_dev {
 #define FLAGS_SUSPENDED		4
 #define FLAGS_RX_ONGOING	5
 #define FLAGS_QOS_APPLIED	6
+#define FLAGS_KEEP_POWER_ON	7
 	volatile unsigned long flags;
 
 	enum sr1xx_suspend_mode suspend_mode;
@@ -361,7 +362,19 @@ static int sr1xx_dev_release(struct inode *inode, struct file *filp)
 {
 	struct sr1xx_dev *sr1xx_dev = filp->private_data;
 
-	stop_rx_thread(sr1xx_dev);
+	/*
+	 * KEEP_POWER_ON flag is only for factory tool which
+	 * needs having the chip active even after this release call.
+	 *
+	 */
+	if (!srflags_test(sr1xx_dev, FLAGS_KEEP_POWER_ON)) {
+		if (srflags_test(sr1xx_dev, FLAGS_PWR_ENABLED)) {
+			dev_warn(&sr1xx_dev->spi->dev, "kernel driver released with power on.\n");
+		}
+		stop_rx_thread(sr1xx_dev);
+	} else {
+		dev_warn(&sr1xx_dev->spi->dev, "kernel driver released with rx thread alive\n");
+	}
 
 	sr1xx_fw_latency_qos(sr1xx_dev, false);
 
@@ -510,6 +523,9 @@ static long sr1xx_dev_ioctl(struct file *filp, unsigned int cmd,
 			dev_info(&sr1xx_dev->spi->dev, "Abort read requested\n");
 			/* This will set FLAGS_READ_ABORTED */
 			stop_rx_thread(sr1xx_dev);
+		} else if (arg == PWR_KEEP_POWER) {
+			dev_info(&sr1xx_dev->spi->dev, "chip won't be powered off.\n");
+			srflags_set(sr1xx_dev, FLAGS_KEEP_POWER_ON);
 		}
 		break;
 	case SR1XX_SET_FWD:
@@ -763,14 +779,14 @@ static int start_rx_thread(struct sr1xx_dev *sr1xx_dev)
 {
 	struct task_struct *thread;
 
-	if (sr1xx_dev->rx_thread) {
-		dev_err(&sr1xx_dev->spi->dev, "Cannot init RX thread, it's alive.\n");
-		return -EIO;
-	}
-
 	if (!rxq_is_empty(&sr1xx_dev->rx_queue)) {
 		dev_warn(&sr1xx_dev->spi->dev, "RX queue was not empty, clear it.\n");
 		rxq_clear(&sr1xx_dev->rx_queue);
+	}
+
+	if (sr1xx_dev->rx_thread) {
+		dev_warn(&sr1xx_dev->spi->dev, "RX thread is already alive.\n");
+		return 0;
 	}
 
 	thread = kthread_run(sr1xx_rx_thread, sr1xx_dev, "sr1xx-rx-thread");
