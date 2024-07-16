@@ -8,6 +8,7 @@
  * Author: Ikjoon Jang <ikjn@google.com>
  */
 
+#include <linux/clk.h>
 #include <linux/delay.h>
 #include <linux/interrupt.h>
 #include <linux/ktime.h>
@@ -57,6 +58,8 @@ struct sr1xx_spi_platform_data {
 
 	struct regulator *regulator_1v8_dig;
 	struct regulator *regulator_1v8_rf;
+
+	struct clk *clk_sleep;
 };
 
 #define USB_HSPHY_1P8_VOL_MIN			1704000 /* uV */
@@ -118,6 +121,7 @@ struct sr1xx_dev {
 #define FLAGS_RX_ONGOING	5
 #define FLAGS_QOS_APPLIED	6
 #define FLAGS_KEEP_POWER_ON	7
+#define FLAGS_CLK_SLEEP_ON	8
 	volatile unsigned long flags;
 
 	enum sr1xx_suspend_mode suspend_mode;
@@ -126,6 +130,21 @@ struct sr1xx_dev {
 
 	struct regulator	*regulator_1v8_dig;
 	struct regulator	*regulator_1v8_rf;
+
+	/*
+	 * "slow" clock: 32.768Khz base clock - used for time tracking during DPD phases.
+	 *
+	 * This gets enabled from ioctl(power-on, resume) and disabled from
+	 * ioctl(power-off, suspend). So this clock stays enabled when upper layer
+	 * doesn't call ioctl(suspend/resume).
+	 *
+	 * Backgrounds:
+	 * In case of AP entering suspend, AP FW automatically changes its parent
+	 * mux to "low power" one, so to prevent clock swallowing in mux switching,
+	 * we need to grab this clock when UWBS is active.
+	 *
+	 */
+	struct clk		*clk_sleep;
 };
 
 enum spi_status_codes {
@@ -421,6 +440,24 @@ static int sr1xx_regulator_ctl(struct sr1xx_dev *sr1xx_dev, bool hpm_dig, bool h
 	return 0;
 }
 
+static void sr1xx_sleep_clk_ctl(struct sr1xx_dev *sr1xx_dev, bool on)
+{
+	if (IS_ERR(sr1xx_dev->clk_sleep))
+		return;
+
+	if (on) {
+		if (!srflags_test_and_set(sr1xx_dev, FLAGS_CLK_SLEEP_ON)) {
+			clk_prepare_enable(sr1xx_dev->clk_sleep);
+			dev_info(&sr1xx_dev->spi->dev, "sleep clock enabled.\n");
+		}
+	} else {
+		if (srflags_test_and_clear(sr1xx_dev, FLAGS_CLK_SLEEP_ON)) {
+			clk_disable_unprepare(sr1xx_dev->clk_sleep);
+			dev_info(&sr1xx_dev->spi->dev, "sleep clock disabled.\n");
+		}
+	}
+}
+
 static int sr1xx_power_ctl(struct sr1xx_dev *sr1xx_dev, bool on)
 {
 	int ret;
@@ -431,6 +468,9 @@ static int sr1xx_power_ctl(struct sr1xx_dev *sr1xx_dev, bool on)
 		if (ret) {
 			return ret;
 		}
+
+		sr1xx_sleep_clk_ctl(sr1xx_dev, true);
+
 		if (!srflags_test_and_set(sr1xx_dev, FLAGS_PWR_ENABLED)) {
 			dev_info(&sr1xx_dev->spi->dev, "requested chip enabled.\n");
 
@@ -448,6 +488,8 @@ static int sr1xx_power_ctl(struct sr1xx_dev *sr1xx_dev, bool on)
 		/* CE low > 80usec --> HPD */
 		usleep_range(160, 240);
 		ret = sr1xx_regulator_ctl(sr1xx_dev, false, false);
+
+		sr1xx_sleep_clk_ctl(sr1xx_dev, false);
 	}
 	return ret;
 }
@@ -485,6 +527,8 @@ static int sr1xx_suspend_ctl(struct sr1xx_dev *sr1xx_dev, bool suspend)
 		default:
 			break;
 		}
+
+		sr1xx_sleep_clk_ctl(sr1xx_dev, false);
 	}
 	if (!ret) {
 		if (suspend)
@@ -1066,6 +1110,14 @@ static int sr1xx_hw_setup(struct device *dev,
 		dev_err(dev, "Unable to set voltage for regulator_1v8_rf:%d\n", ret);
 		goto fail_gpio;
 	}
+
+	platform_data->clk_sleep = devm_clk_get(dev, "slow");
+	if (IS_ERR(platform_data->clk_sleep)) {
+		dev_info(dev, "slow clock was not provided.\n");
+	} else {
+		dev_info(dev, "slow clock provided.\n");
+	}
+
 	dev_info(dev," PMIC Power configure : %s \n", __func__);
 	ret = 0;
 	return ret;
@@ -1182,6 +1234,8 @@ static int sr1xx_probe(struct spi_device *spi)
 		dev_err(&spi->dev, "failed to do spi_setup()\n");
 		goto err_alloc;
 	}
+
+	sr1xx_dev->clk_sleep = platform_data.clk_sleep;
 
 	sr1xx_dev->spi = spi;
 	sr1xx_dev->sr1xx_device.minor = MISC_DYNAMIC_MINOR;
