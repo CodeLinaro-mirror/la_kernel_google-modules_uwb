@@ -433,7 +433,7 @@ static int sr1xx_regulator_ctl(struct sr1xx_dev *sr1xx_dev, bool hpm_dig, bool h
 	ret = regulator_set_load(sr1xx_dev->regulator_1v8_rf, ua_rf);
 	if (ret) {
 		regulator_set_load(sr1xx_dev->regulator_1v8_dig, ua_dig_org);
-		dev_err(&sr1xx_dev->spi->dev, "failed to set rf regulator load\n", ua_rf);
+		dev_err(&sr1xx_dev->spi->dev, "failed to set rf regulator load %duA\n", ua_rf);
 		return ret;
 	}
 	usleep_range(50, 100);
